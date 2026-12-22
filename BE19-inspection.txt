@@ -1,0 +1,761 @@
+===== EmployeeController.php =====
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Department;
+use App\Models\Designation;
+use App\Models\Employee;
+use App\Models\Project;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Http\RedirectResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
+use Illuminate\View\View;
+
+class EmployeeController extends Controller
+{
+    public function index(Request $request): View
+    {
+        $filters = $request->validate([
+            'search' => ['nullable', 'string', 'max:100'],
+            'department_ids' => ['sometimes', 'array', 'max:20'],
+            'department_ids.*' => ['integer', 'distinct', 'exists:departments,id'],
+            'designation_ids' => ['sometimes', 'array', 'max:20'],
+            'designation_ids.*' => ['integer', 'distinct', 'exists:designations,id'],
+            'statuses' => ['sometimes', 'array', 'max:3'],
+            'statuses.*' => ['string', Rule::in(['active', 'inactive', 'on_leave'])],
+            'date_from' => ['nullable', 'date'],
+            'date_to' => array_merge(
+                ['nullable', 'date'],
+                $request->filled('date_from') ? ['after_or_equal:date_from'] : []
+            ),
+            'sort_by' => ['nullable', Rule::in(['name', 'joining_date', 'department'])],
+            'sort_direction' => ['nullable', Rule::in(['asc', 'desc'])],
+        ]);
+
+        $employees = Employee::query()
+            ->with([
+                'department:id,name',
+                'designation:id,name',
+            ])
+            ->when(
+                isset($filters['search']) && $filters['search'] !== '',
+                fn (Builder $query) => $query->search($filters['search'])
+            )
+            ->when(
+                $filters['department_ids'] ?? [],
+                fn (Builder $query, array $ids) => $query->filterDepartments($ids)
+            )
+            ->when(
+                $filters['designation_ids'] ?? [],
+                fn (Builder $query, array $ids) => $query->filterDesignations($ids)
+            )
+            ->when(
+                $filters['statuses'] ?? [],
+                fn (Builder $query, array $statuses) => $query->filterStatuses($statuses)
+            )
+            ->when(
+                $filters['date_from'] ?? $filters['date_to'] ?? null,
+                fn (Builder $query) => $query->joiningDateRange(
+                    $filters['date_from'] ?? null,
+                    $filters['date_to'] ?? null
+                )
+            )
+            ->sortBy(
+                $filters['sort_by'] ?? 'joining_date',
+                $filters['sort_direction'] ?? 'desc'
+            )
+            ->paginate(10)
+            ->withQueryString();
+
+        return view('employees.index', [
+            'employees' => $employees,
+            'departments' => Department::query()
+                ->orderBy('name')
+                ->get(['id', 'name']),
+            'designations' => Designation::query()
+                ->orderBy('name')
+                ->get(['id', 'name']),
+        ]);
+    }
+
+    public function create(): View
+    {
+        return view('employees.create', [
+            'departments' => Department::orderBy('name')->get(),
+            'designations' => Designation::orderBy('name')->get(),
+        ]);
+    }
+
+    public function store(Request $request): RedirectResponse
+    {
+        $employee = Employee::create(
+            $this->validatedEmployeeData($request)
+        );
+
+        return redirect()
+            ->route('employees.show', $employee)
+            ->with('success', 'Employee created successfully.');
+    }
+
+    public function show(Employee $employee): View
+    {
+        $employee->load([
+            'department',
+            'designation',
+            'documents',
+            'projects',
+        ]);
+
+        $availableProjects = Project::query()
+            ->whereDoesntHave('employees', function (Builder $query) use ($employee) {
+                $query->whereKey($employee->getKey());
+            })
+            ->orderBy('name')
+            ->get();
+
+        return view('employees.show', compact('employee', 'availableProjects'));
+    }
+
+    public function edit(Employee $employee): View
+    {
+        return view('employees.edit', [
+            'employee' => $employee,
+            'departments' => Department::orderBy('name')->get(),
+            'designations' => Designation::orderBy('name')->get(),
+        ]);
+    }
+
+    public function update(
+        Request $request,
+        Employee $employee
+    ): RedirectResponse {
+        $employee->update(
+            $this->validatedEmployeeData($request, $employee)
+        );
+
+        return redirect()
+            ->route('employees.show', $employee)
+            ->with('success', 'Employee updated successfully.');
+    }
+
+    public function destroy(Employee $employee): RedirectResponse
+    {
+        $employee->delete();
+
+        return redirect()
+            ->route('employees.index')
+            ->with('success', 'Employee moved to trash successfully.');
+    }
+
+    public function trashed(): View
+    {
+        $employees = Employee::onlyTrashed()
+            ->with(['department', 'designation'])
+            ->latest('deleted_at')
+            ->paginate(10);
+
+        return view('employees.trashed', compact('employees'));
+    }
+
+    public function restore(int $id): RedirectResponse
+    {
+        $employee = Employee::onlyTrashed()->findOrFail($id);
+
+        $employee->restore();
+
+        return redirect()
+            ->route('employees.show', $employee)
+            ->with('success', 'Employee restored successfully.');
+    }
+
+    private function validatedEmployeeData(
+        Request $request,
+        ?Employee $employee = null
+    ): array {
+        $emailRule = Rule::unique('employees', 'email');
+
+        if ($employee !== null) {
+            $emailRule->ignore($employee->getKey());
+        }
+
+        return $request->validate([
+            'first_name' => ['required', 'string', 'max:100'],
+            'last_name' => ['required', 'string', 'max:100'],
+            'email' => ['required', 'string', 'email', 'max:150', $emailRule],
+            'phone' => ['nullable', 'string', 'max:30'],
+            'department_id' => ['required', 'integer', 'exists:departments,id'],
+            'designation_id' => [
+                'required',
+                'integer',
+                Rule::exists('designations', 'id')
+                    ->where(fn ($query) => $query->where(
+                        'department_id',
+                        $request->input('department_id')
+                    )),
+            ],
+            'date_of_joining' => ['required', 'date'],
+            'employment_type' => ['required', Rule::in(['permanent', 'contract', 'part_time'])],
+            'salary' => ['required', 'numeric', 'min:0', 'max:9999999999.99'],
+            'status' => ['required', Rule::in(['active', 'inactive', 'on_leave'])],
+            'address' => ['nullable', 'string'],
+        ]);
+    }
+}
+
+===== Employee.php =====
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Support\Str;
+
+class Employee extends Model
+{
+    use HasFactory, SoftDeletes;
+
+    protected $fillable = [
+        'employee_code',
+        'first_name',
+        'last_name',
+        'email',
+        'phone',
+        'department_id',
+        'designation_id',
+        'date_of_joining',
+        'employment_type',
+        'salary',
+        'status',
+        'address',
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'date_of_joining' => 'date',
+            'salary' => 'decimal:2',
+        ];
+    }
+
+    protected function fullName(): Attribute
+    {
+        return Attribute::get(
+            fn () => trim($this->first_name.' '.$this->last_name)
+        );
+    }
+
+    protected function email(): Attribute
+    {
+        return Attribute::make(
+            set: fn (string $value) => strtolower(trim($value))
+        );
+    }
+
+    protected static function booted(): void
+    {
+        static::creating(function (Employee $employee): void {
+            if (blank($employee->employee_code)) {
+                do {
+                    $code = 'EMP-'.strtoupper(Str::random(10));
+                } while (
+                    static::withTrashed()
+                        ->where('employee_code', $code)
+                        ->exists()
+                );
+
+                $employee->employee_code = $code;
+            }
+        });
+    }
+
+    public function department(): BelongsTo
+    {
+        return $this->belongsTo(Department::class);
+    }
+
+    public function designation(): BelongsTo
+    {
+        return $this->belongsTo(Designation::class);
+    }
+
+    public function documents(): HasMany
+    {
+        return $this->hasMany(EmployeeDocument::class);
+    }
+
+    public function projects(): BelongsToMany
+    {
+        return $this->belongsToMany(Project::class)
+            ->withPivot([
+                'assigned_date',
+                'project_role',
+                'assignment_status',
+            ]);
+    }
+
+    public function scopeSearch(Builder $query, ?string $search): Builder
+    {
+        $search = trim((string) $search);
+
+        if ($search === '') {
+            return $query;
+        }
+
+        $nameTerms = preg_split('/\s+/', $search, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+
+        return $query->where(function (Builder $query) use ($search, $nameTerms) {
+            $query->where(function (Builder $nameQuery) use ($nameTerms) {
+                foreach ($nameTerms as $term) {
+                    $nameQuery->where(function (Builder $termQuery) use ($term) {
+                        $termQuery->where('first_name', 'like', "%{$term}%")
+                            ->orWhere('last_name', 'like', "%{$term}%");
+                    });
+                }
+            })
+                ->orWhere('email', 'like', "%{$search}%")
+                ->orWhere('employee_code', 'like', "%{$search}%");
+        });
+    }
+
+    public function scopeFilterDepartments(Builder $query, array $departmentIds): Builder
+    {
+        return $query->whereIn('department_id', $departmentIds);
+    }
+
+    public function scopeFilterDesignations(Builder $query, array $designationIds): Builder
+    {
+        return $query->whereIn('designation_id', $designationIds);
+    }
+
+    public function scopeFilterStatuses(Builder $query, array $statuses): Builder
+    {
+        return $query->whereIn('status', $statuses);
+    }
+
+    public function scopeJoiningDateRange(
+        Builder $query,
+        ?string $dateFrom,
+        ?string $dateTo
+    ): Builder {
+        return $query
+            ->when(
+                $dateFrom,
+                fn (Builder $query) => $query->where('date_of_joining', '>=', $dateFrom)
+            )
+            ->when(
+                $dateTo,
+                fn (Builder $query) => $query->where('date_of_joining', '<=', $dateTo)
+            );
+    }
+
+    public function scopeSortBy(
+        Builder $query,
+        string $sortBy,
+        string $direction = 'asc'
+    ): Builder {
+        $direction = strtolower($direction) === 'desc' ? 'desc' : 'asc';
+
+        $query = match ($sortBy) {
+            'name' => $query
+                ->orderBy('employees.first_name', $direction)
+                ->orderBy('employees.last_name', $direction),
+            'department' => $query->orderBy(
+                Department::query()
+                    ->select('name')
+                    ->whereColumn('departments.id', 'employees.department_id'),
+                $direction
+            ),
+            default => $query->orderBy('employees.date_of_joining', $direction),
+        };
+
+        return $query->orderBy('employees.id', $direction);
+    }
+}
+
+===== Employee form partial =====
+<div class="card">
+    <label for="first_name">First Name</label>
+    <input type="text" id="first_name" name="first_name" value="{{ old('first_name', $employee?->first_name) }}"
+        required>
+    @error('first_name')
+    <div class="error">{{ $message }}</div> @enderror
+
+    <label for="last_name">Last Name</label>
+    <input type="text" id="last_name" name="last_name" value="{{ old('last_name', $employee?->last_name) }}" required>
+    @error('last_name')
+    <div class="error">{{ $message }}</div> @enderror
+
+    <label for="email">Email</label>
+    <input type="email" id="email" name="email" value="{{ old('email', $employee?->email) }}" required>
+    @error('email')
+    <div class="error">{{ $message }}</div> @enderror
+
+    <label for="phone">Phone</label>
+    <input type="text" id="phone" name="phone" value="{{ old('phone', $employee?->phone) }}">
+    @error('phone')
+    <div class="error">{{ $message }}</div> @enderror
+
+    <label for="department_id">Department</label>
+    <select name="department_id" id="department_id" required>
+        <option value="">Select department</option>
+
+        @foreach ($departments as $department)
+            <option value="{{ $department->id }}" @selected(old('department_id', $employee?->department_id) == $department->id)>
+                {{ $department->name }}
+            </option>
+        @endforeach
+    </select>
+    @error('department_id')
+    <div class="error">{{ $message }}</div> @enderror
+
+    <label for="designation_id">Designation</label>
+    <select name="designation_id" id="designation_id" required>
+        <option value="">Select designation</option>
+
+        @foreach ($designations as $designation)
+            <option value="{{ $designation->id }}" data-department="{{ $designation->department_id }}"
+                @selected(old('designation_id', $employee?->designation_id) == $designation->id)>
+                {{ $designation->name }} — {{ $designation->department->name }}
+            </option>
+        @endforeach
+    </select>
+    @error('designation_id')
+    <div class="error">{{ $message }}</div> @enderror
+
+    <label for="date_of_joining">Joining Date</label>
+    <input type="date" id="date_of_joining" name="date_of_joining"
+        value="{{ old('date_of_joining', $employee?->date_of_joining?->format('Y-m-d')) }}" required>
+    @error('date_of_joining')
+    <div class="error">{{ $message }}</div> @enderror
+
+    <label for="employment_type">Employment Type</label>
+    <select name="employment_type" id="employment_type" required>
+        @foreach (['permanent', 'contract', 'part_time'] as $type)
+            <option value="{{ $type }}" @selected(old('employment_type', $employee?->employment_type ?? 'permanent') === $type)>
+                {{ ucfirst(str_replace('_', ' ', $type)) }}
+            </option>
+        @endforeach
+    </select>
+
+    <label for="salary">Salary</label>
+    <input type="number" id="salary" name="salary" min="0" step="0.01" value="{{ old('salary', $employee?->salary) }}"
+        required>
+    @error('salary')
+    <div class="error">{{ $message }}</div> @enderror
+
+    <label for="status">Status</label>
+    <select name="status" id="status" required>
+        @foreach (['active', 'inactive', 'on_leave'] as $status)
+            <option value="{{ $status }}" @selected(old('status', $employee?->status ?? 'active') === $status)>
+                {{ ucfirst(str_replace('_', ' ', $status)) }}
+            </option>
+        @endforeach
+    </select>
+
+    <label for="address">Address</label>
+    <textarea id="address" name="address">{{ old('address', $employee?->address) }}</textarea>
+    @error('address')
+    <div class="error">{{ $message }}</div> @enderror
+
+    <div class="actions" style="margin-top:20px">
+        <button type="submit">{{ $submitLabel }}</button>
+
+        <a href="{{ route('employees.index') }}" class="btn btn-secondary">
+            Cancel
+        </a>
+    </div>
+</div>
+
+<script>
+    const departmentSelect = document.getElementById('department_id');
+    const designationSelect = document.getElementById('designation_id');
+
+    function filterDesignations() {
+        const departmentId = departmentSelect.value;
+
+        Array.from(designationSelect.options).forEach(option => {
+            if (!option.value) return;
+
+            const visible =
+                !departmentId || option.dataset.department === departmentId;
+
+            option.hidden = !visible;
+            option.disabled = !visible;
+
+            if (!visible && option.selected) {
+                designationSelect.value = '';
+            }
+        });
+    }
+
+    departmentSelect.addEventListener('change', filterDesignations);
+    filterDesignations();
+</script>
+===== Flash partial =====
+@if (session('success'))
+    <div class="alert alert-success">
+        {{ session('success') }}
+    </div>
+@endif
+
+@if (session('error'))
+    <div class="alert alert-error">
+        {{ session('error') }}
+    </div>
+@endif
+
+@if ($errors->any())
+    <div class="alert alert-error">
+        <strong>Please correct the following errors:</strong>
+
+        <ul>
+            @foreach ($errors->all() as $error)
+                <li>{{ $error }}</li>
+            @endforeach
+        </ul>
+    </div>
+@endif
+===== Web routes =====
+<?php
+
+use App\Http\Controllers\DepartmentController;
+use App\Http\Controllers\DesignationController;
+use App\Http\Controllers\EmployeeController;
+use App\Http\Controllers\EmployeeProjectController;
+use App\Http\Controllers\ProjectController;
+use Illuminate\Support\Facades\Route;
+
+Route::redirect('/', '/employees');
+
+Route::resource('departments', DepartmentController::class);
+
+Route::resource('designations', DesignationController::class);
+
+Route::get('/projects', [ProjectController::class, 'index'])->name('projects.index');
+Route::post('/projects', [ProjectController::class, 'store'])->name('projects.store');
+
+Route::get('/employees/trashed', [
+    EmployeeController::class,
+    'trashed',
+])->name('employees.trashed');
+
+Route::put('/employees/{id}/restore', [
+    EmployeeController::class,
+    'restore',
+])->whereNumber('id')->name('employees.restore');
+
+Route::resource('employees', EmployeeController::class);
+
+Route::post('/employees/{employee}/projects', [
+    EmployeeProjectController::class,
+    'store',
+])->name('employees.projects.store');
+
+Route::delete('/employees/{employee}/projects/{project}', [
+    EmployeeProjectController::class,
+    'destroy',
+])->name('employees.projects.destroy');
+
+===== Employee CRUD tests =====
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\Department;
+use App\Models\Designation;
+use App\Models\Employee;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Tests\TestCase;
+
+class EmployeeCrudTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private function validEmployeeData(): array
+    {
+        $department = Department::factory()->create();
+
+        $designation = Designation::factory()->create([
+            'department_id' => $department->id,
+        ]);
+
+        return [
+            'first_name' => 'Pervaiz',
+            'last_name' => 'Ahmed',
+            'email' => fake()->unique()->safeEmail(),
+            'phone' => '03001234567',
+            'department_id' => $department->id,
+            'designation_id' => $designation->id,
+            'date_of_joining' => '2025-01-15',
+            'employment_type' => 'permanent',
+            'salary' => 75000,
+            'status' => 'active',
+            'address' => 'Karachi, Pakistan',
+        ];
+    }
+
+    public function test_employee_listing_displays_records(): void
+    {
+        $employee = Employee::factory()->create();
+
+        $this->get(route('employees.index'))
+            ->assertOk()
+            ->assertSee($employee->email);
+    }
+
+    public function test_employee_can_be_created(): void
+    {
+        $data = $this->validEmployeeData();
+
+        $this->post(route('employees.store'), $data)
+            ->assertRedirect();
+
+        $this->assertDatabaseHas('employees', [
+            'email' => $data['email'],
+            'first_name' => 'Pervaiz',
+        ]);
+    }
+
+    public function test_employee_details_can_be_viewed(): void
+    {
+        $employee = Employee::factory()->create();
+
+        $this->get(route('employees.show', $employee))
+            ->assertOk()
+            ->assertSee($employee->email);
+    }
+
+    public function test_employee_can_be_updated(): void
+    {
+        $employee = Employee::factory()->create();
+
+        $data = $this->validEmployeeData();
+
+        $this->put(route('employees.update', $employee), $data)
+            ->assertRedirect();
+
+        $this->assertDatabaseHas('employees', [
+            'id' => $employee->id,
+            'first_name' => 'Pervaiz',
+            'email' => $data['email'],
+        ]);
+    }
+
+    public function test_employee_can_be_soft_deleted_and_restored(): void
+    {
+        $employee = Employee::factory()->create();
+
+        $this->delete(route('employees.destroy', $employee))
+            ->assertRedirect(route('employees.index'));
+
+        $this->assertSoftDeleted('employees', [
+            'id' => $employee->id,
+        ]);
+
+        $this->get(route('employees.trashed'))
+            ->assertOk()
+            ->assertSee($employee->email);
+
+        $this->put(route('employees.restore', $employee->id))
+            ->assertRedirect(route('employees.show', $employee));
+
+        $this->assertDatabaseHas('employees', [
+            'id' => $employee->id,
+            'deleted_at' => null,
+        ]);
+    }
+
+    public function test_employee_can_be_searched_by_name(): void
+    {
+        $employee = Employee::factory()->create([
+            'first_name' => 'SearchablePerson',
+        ]);
+
+        Employee::factory()->create([
+            'first_name' => 'DifferentPerson',
+        ]);
+
+        $this->get(route('employees.index', [
+            'search' => 'SearchablePerson',
+        ]))
+            ->assertOk()
+            ->assertSee($employee->email)
+            ->assertDontSee('DifferentPerson');
+    }
+
+    public function test_employee_cannot_be_created_with_an_invalid_designation(): void
+    {
+        $department = Department::factory()->create();
+        $anotherDepartment = Department::factory()->create();
+
+        $designation = Designation::factory()->create([
+            'department_id' => $anotherDepartment->id,
+        ]);
+
+        $data = $this->validEmployeeData();
+
+        $data['department_id'] = $department->id;
+        $data['designation_id'] = $designation->id;
+
+        $this->post(route('employees.store'), $data)
+            ->assertSessionHasErrors('designation_id');
+    }
+}
+
+===== Employee table migration =====
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        Schema::create('employees', function (Blueprint $table) {
+            $table->id();
+
+            $table->string('employee_code', 30)->unique();
+            $table->string('first_name', 100);
+            $table->string('last_name', 100);
+            $table->string('email', 150)->unique();
+            $table->string('phone', 30)->nullable();
+
+            $table->foreignId('department_id')
+                ->constrained()
+                ->restrictOnDelete();
+
+            $table->foreignId('designation_id')
+                ->constrained()
+                ->restrictOnDelete();
+
+            $table->date('date_of_joining');
+            $table->string('employment_type', 30)->default('permanent');
+            $table->decimal('salary', 12, 2);
+            $table->string('status', 20)->default('active');
+            $table->text('address')->nullable();
+
+            $table->index('department_id');
+            $table->index('designation_id');
+            $table->index('status');
+            $table->index('date_of_joining');
+
+            $table->timestamps();
+            $table->softDeletes();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('employees');
+    }
+};
